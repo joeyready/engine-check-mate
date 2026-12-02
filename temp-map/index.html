@@ -1,0 +1,453 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engine-Check-Mate — GPS Drive Trace</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+
+body {
+  margin:0;
+  background:#101820;
+  color:#e8eef2;
+  font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;
+}
+
+header {
+  padding:18px 22px;
+  background:#17232d;
+  border-bottom:1px solid #2b3b48;
+}
+
+h1 { margin:0; font-size:19px; letter-spacing:.04em; }
+.sub { color:#9fb0bd; margin-top:4px; font-size:12px; }
+
+main {
+  display:grid;
+  grid-template-columns:300px 1fr;
+  min-height:calc(100vh - 72px);
+}
+
+aside {
+  padding:18px;
+  border-right:1px solid #2b3b48;
+  background:#131f28;
+}
+
+#map {
+  min-height:620px;
+  height:calc(100vh - 72px);
+  background:#d9e0e4;
+}
+
+.stat {
+  padding:11px 0;
+  border-bottom:1px solid #2b3b48;
+}
+
+.label {
+  color:#94a7b5;
+  font-size:11px;
+  text-transform:uppercase;
+  letter-spacing:.08em;
+}
+
+.value {
+  font-size:18px;
+  font-weight:650;
+  margin-top:2px;
+}
+
+.note {
+  margin-top:18px;
+  color:#a9bac5;
+  font-size:12px;
+}
+
+.legend {
+  display:flex;
+  gap:9px;
+  align-items:center;
+  margin-top:14px;
+  color:#b8c5ce;
+  font-size:12px;
+}
+
+.dot {
+  width:10px;
+  height:10px;
+  border-radius:50%;
+  display:inline-block;
+}
+
+#status {
+  margin-top:15px;
+  color:#67b7ff;
+  font-size:12px;
+}
+
+.error { color:#ff7777 !important; }
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background:#17232d;
+  color:#e8eef2;
+}
+
+.leaflet-popup-content { margin:10px 13px; }
+
+@media(max-width:760px) {
+  main { grid-template-columns:1fr; }
+  aside {
+    border-right:0;
+    border-bottom:1px solid #2b3b48;
+  }
+  #map { height:65vh; min-height:450px; }
+}
+</style>
+</head>
+
+<body>
+
+<header>
+  <h1>ENGINE-CHECK-MATE / GPS DRIVE TRACE</h1>
+  <div class="sub">Live data loaded from telemetry.csv</div>
+</header>
+
+<main>
+
+<aside>
+
+  <div class="stat">
+    <div class="label">GPS fixes plotted</div>
+    <div class="value" id="fixes">—</div>
+  </div>
+
+  <div class="stat">
+    <div class="label">Track segments</div>
+    <div class="value" id="segments">—</div>
+  </div>
+
+  <div class="stat">
+    <div class="label">Average satellites</div>
+    <div class="value" id="satellites">—</div>
+  </div>
+
+  <div class="stat">
+    <div class="label">Average HDOP</div>
+    <div class="value" id="hdop">—</div>
+  </div>
+
+  <div class="stat">
+    <div class="label">First recorded fix</div>
+    <div class="value" id="first" style="font-size:14px">—</div>
+  </div>
+
+  <div class="stat">
+    <div class="label">Last recorded fix</div>
+    <div class="value" id="last" style="font-size:14px">—</div>
+  </div>
+
+  <div class="legend">
+    <span class="dot" style="background:#24c78a"></span> Start
+  </div>
+
+  <div class="legend">
+    <span class="dot" style="background:#f05b5b"></span> End
+  </div>
+
+  <div class="note">
+    The route uses recorded GPS coordinates from your telemetry CSV.
+    Gaps in GPS reception are preserved rather than connected with
+    artificial straight lines. Click route markers for GPS details.
+  </div>
+
+  <div id="status">Loading telemetry.csv...</div>
+
+</aside>
+
+<div id="map" role="application" aria-label="Map of recorded GPS drive"></div>
+
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+crossorigin=""></script>
+
+<script>
+
+// Initialize map
+const map = L.map('map').setView([33.75, -117.87], 14);
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom:19,
+  attribution:'&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+
+// CSV parser that handles quoted fields
+function parseCSV(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    const next = text[i + 1];
+
+    if (char === '"' && quoted && next === '"') {
+      field += '"';
+      i++;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (char === ',' && !quoted) {
+      row.push(field.trim());
+      field = '';
+    } else if ((char === '\n' || char === '\r') && !quoted) {
+      if (char === '\r' && next === '\n') i++;
+      row.push(field.trim());
+
+      if (row.some(value => value !== '')) {
+        rows.push(row);
+      }
+
+      row = [];
+      field = '';
+    } else {
+      field += char;
+    }
+  }
+
+  if (field || row.length) {
+    row.push(field.trim());
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+
+// Load and process telemetry
+async function loadTelemetry() {
+  const status = document.getElementById('status');
+
+  try {
+    const response = await fetch('telemetry.csv', {
+      cache: 'no-store'
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        'Could not find telemetry.csv (HTTP ' + response.status + ')'
+      );
+    }
+
+    const csvText = await response.text();
+    const rows = parseCSV(csvText);
+
+    if (rows.length < 2) {
+      throw new Error('CSV is empty or contains no data rows.');
+    }
+
+    // Normalize column names
+    const headers = rows[0].map(h =>
+      h.replace(/^\uFEFF/, '').trim().toLowerCase()
+    );
+
+    const column = name => headers.indexOf(name);
+
+    const required = [
+      'timestamp',
+      'latitude',
+      'longitude',
+      'satellites',
+      'hdop'
+    ];
+
+    for (const name of required) {
+      if (column(name) === -1) {
+        throw new Error('Missing CSV column: ' + name);
+      }
+    }
+
+    // Convert CSV rows to GPS points
+    const points = rows.slice(1).map(row => {
+      const get = name => row[column(name)] ?? '';
+
+      return {
+        lat: Number(get('latitude')),
+        lon: Number(get('longitude')),
+        time: get('timestamp'),
+        sats: Number(get('satellites')),
+        hdop: Number(get('hdop')),
+        state: get('gps_state') || 'UNKNOWN',
+        uptime: Number(get('uptime_ms'))
+      };
+    }).filter(p =>
+      Number.isFinite(p.lat) &&
+      Number.isFinite(p.lon) &&
+      p.lat >= -90 && p.lat <= 90 &&
+      p.lon >= -180 && p.lon <= 180 &&
+      (p.lat !== 0 || p.lon !== 0)
+    );
+
+    if (!points.length) {
+      throw new Error('No valid GPS coordinates found in CSV.');
+    }
+
+    // Sort by actual timestamp, oldest to newest
+    points.sort((a, b) => {
+      return Date.parse(a.time) - Date.parse(b.time);
+    });
+
+    // Split route when recording gaps exceed 120 seconds
+    const segments = [];
+    let currentSegment = [];
+
+    points.forEach((point, index) => {
+      if (index > 0) {
+        const previous = points[index - 1];
+
+        let gap = 0;
+
+        if (previous.uptime > 0 && point.uptime > 0) {
+          gap = point.uptime - previous.uptime;
+        } else {
+          gap = new Date(point.time).getTime() -
+                new Date(previous.time).getTime();
+        }
+
+        if (gap > 120000) {
+          if (currentSegment.length) {
+            segments.push(currentSegment);
+          }
+          currentSegment = [];
+        }
+      }
+
+      currentSegment.push(point);
+    });
+
+    if (currentSegment.length) {
+      segments.push(currentSegment);
+    }
+
+    // Update statistics
+    const average = values => {
+      const valid = values.filter(v =>
+        Number.isFinite(v) && v >= 0
+      );
+      return valid.length
+        ? (valid.reduce((a, b) => a + b, 0) / valid.length).toFixed(2)
+        : '—';
+    };
+
+    document.getElementById('fixes').textContent = points.length;
+    document.getElementById('segments').textContent = segments.length;
+
+    document.getElementById('satellites').textContent =
+      average(points.map(p => p.sats));
+
+    document.getElementById('hdop').textContent =
+      average(points.map(p => p.hdop).filter(v => v < 99.99));
+
+    document.getElementById('first').textContent = points[0].time;
+    document.getElementById('last').textContent =
+      points[points.length - 1].time;
+
+    console.log('Number of segments:', segments.length);
+
+    segments.forEach((segment, i) => {
+      console.log('Segment:', i);
+      console.log('Point count:', segment.length);
+      console.log('First 5 points:', segment.slice(0, 5));
+    });
+    // Draw route
+    const bounds = [];
+
+    segments.forEach(segment => {
+      const latlngs = segment.map(p => [p.lat, p.lon]);
+
+      latlngs.forEach(p => bounds.push(p));
+
+      if (latlngs.length > 1) {
+        L.polyline(latlngs, {
+          color:'#1677ff',
+          weight:5,
+          opacity:.88
+        }).addTo(map);
+      }
+
+      // Keep marker count manageable
+      const stride = Math.max(1, Math.floor(segment.length / 666));
+
+      segment.forEach((p, i) => {
+        if (i % stride === 0 || i === segment.length - 1) {
+
+          L.circleMarker([p.lat, p.lon], {
+            radius:4,
+            color:'#102a43',
+            weight:1,
+            fillColor:'#67b7ff',
+            fillOpacity:.95
+          }).bindPopup(
+            '<b>' + p.time + '</b>' +
+            '<br>Satellites: ' + p.sats +
+            '<br>HDOP: ' + p.hdop +
+            '<br>GPS state: ' + p.state
+          ).addTo(map);
+        }
+      });
+    });
+
+    // Start marker
+    const first = points[0];
+
+    L.circleMarker([first.lat, first.lon], {
+      radius:8,
+      color:'#0b4d37',
+      weight:2,
+      fillColor:'#24c78a',
+      fillOpacity:1
+    }).bindPopup(
+      '<b>START</b><br>' + first.time
+    ).addTo(map);
+
+    // End marker
+    const last = points[points.length - 1];
+
+    L.circleMarker([last.lat, last.lon], {
+      radius:8,
+      color:'#6b1e1e',
+      weight:2,
+      fillColor:'#f05b5b',
+      fillOpacity:1
+    }).bindPopup(
+      '<b>END</b><br>' + last.time
+    ).addTo(map);
+
+    map.fitBounds(bounds, {padding:[28, 28]});
+
+    status.textContent =
+      'Successfully loaded ' + points.length + ' GPS fixes.';
+
+  } catch (error) {
+    console.error(error);
+    status.textContent = 'ERROR: ' + error.message;
+    status.classList.add('error');
+  }
+}
+
+loadTelemetry();
+
+</script>
+</body>
+</html>
